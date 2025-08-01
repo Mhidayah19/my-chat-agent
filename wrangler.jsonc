@@ -1,26 +1,18 @@
 {
-  "name": "my-chat-agent",
-  "main": "src/server.ts",
-  "compatibility_date": "2025-05-07",
-  "compatibility_flags": [
-    "nodejs_compat",
-    "nodejs_compat_populate_process_env",
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mymediset-chat",
+  "compatibility_date": "2025-05-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "src/server/index.ts",
+  "workers_dev": false,
+  "ai": {
+    "binding": "AI",
+  },
+  "routes": [
+    { "pattern": "playground.ai.cloudflare.com", "custom_domain": true },
   ],
   "assets": {
-    "directory": "public",
+    "directory": "dist",
+    "not_found_handling": "single-page-application",
   },
-  "durable_objects": {
-    "bindings": [
-      {
-        "name": "Chat",
-        "class_name": "Chat",
-      },
-    ],
-  },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": ["Chat"],
-    },
-  ],
 }

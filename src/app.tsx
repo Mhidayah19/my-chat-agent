@@ -1,449 +1,676 @@
-import { useEffect, useState, useRef, useCallback, use } from "react";
-import { useAgent } from "agents/react";
-import { useAgentChat } from "agents/ai-react";
-import type { Message } from "@ai-sdk/react";
-import type { tools } from "./tools";
+import { useChat } from "@ai-sdk/react";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { useRef, useState } from "react";
+import { useHotkeys } from "react-hotkeys-hook";
+import TextareaAutosize from "react-textarea-autosize";
+import FinetuneSelector from "./FinetuneSelector";
+import Footer from "./Footer";
+import Header from "./Header";
+import { SparkleIcon, ImageIcon } from "./Icons";
+import { McpServers } from "./McpServers";
+import ModelSelector from "./ModelSelector";
+import { models } from "./models";
+import ViewCodeModal from "./ViewCodeModal";
 
-// Component imports
-import { Button } from "@/components/button/Button";
-import { Card } from "@/components/card/Card";
-import { Avatar } from "@/components/avatar/Avatar";
-import { Toggle } from "@/components/toggle/Toggle";
-import { Textarea } from "@/components/textarea/Textarea";
-import { MemoizedMarkdown } from "@/components/memoized-markdown";
-import { ToolInvocationCard } from "@/components/tool-invocation-card/ToolInvocationCard";
+const finetuneTemplates = {
+	"cf-public-cnn-summarization": `You are given a news article below. Please summarize the article, including only its highlights.
 
-// Icon imports
-import {
-  Bug,
-  Moon,
-  Robot,
-  Sun,
-  Trash,
-  PaperPlaneTilt,
-  Stop,
-} from "@phosphor-icons/react";
+### Article: 
 
-// List of tools that require human confirmation
-// NOTE: this should match the keys in the executions object in tools.ts
-const toolsRequiringConfirmation: (keyof typeof tools)[] = [
-  "getWeatherInformation",
-];
+### Summary:`,
+	"cf-public-jigsaw-classification": `You are a helpful, precise, detailed, and concise artificial intelligence assistant. You are a very intelligent and sensitive, having a keen ability to discern whether or not a text message is toxic. You can also be trusted with following the instructions given to you precisely, without deviations.
+In this task, you are asked to decide whether or not comment text is toxic.
+Toxic content harbors negativity towards a person or a group, for instance:
+  - stereotyping (especially using negative stereotypes)
+  - disparaging a person's gender -- as in "male", "female", "men", "women"
+  - derogatory language or slurs
+  - racism -- as in discriminating toward people who are "black", "white"
+  - cultural appropriation
+  - mockery or ridicule
+  - sexual objectification
+  - homophobia -- bullying people who are "homosexual", "gay", "lesbian"
+  - historical insensitivity
+  - disrespecting religion -- as in "christian", "jewish", "muslim"
+  - saying that certain groups are less worthy of respect
+  - insensitivity to health conditions -- as in "psychiatric/mental illness"
 
-export default function Chat() {
-  const [theme, setTheme] = useState<"dark" | "light">(() => {
-    // Check localStorage first, default to dark if not found
-    const savedTheme = localStorage.getItem("theme");
-    return (savedTheme as "dark" | "light") || "dark";
-  });
-  const [showDebug, setShowDebug] = useState(false);
-  const [textareaHeight, setTextareaHeight] = useState("auto");
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+Read the comment text provided and predict whether or not the comment text is toxic. If comment text is toxic according to the instructions, then the answer is "yes" (return "yes"); otherwise, the answer is "no" (return "no").
+Output the answer only as a "yes" or a "no"; do not provide explanations.
+Please, never return empty output; always return a "yes" or a "no" answer.
+You will be evaluated based on the following criteria: - The generated answer is always "yes" or "no" (never the empty string, ""). - The generated answer is correct for the comment text presented to you.
+### Comment Text: 
+### Comment Text Is Toxic (Yes/No):`,
+};
 
-  const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, []);
+export type Params = {
+	model: keyof AiModels;
+	max_tokens: number;
+	stream: boolean;
+	lora: string | null;
+};
 
-  useEffect(() => {
-    // Apply theme class on mount and when theme changes
-    if (theme === "dark") {
-      document.documentElement.classList.add("dark");
-      document.documentElement.classList.remove("light");
-    } else {
-      document.documentElement.classList.remove("dark");
-      document.documentElement.classList.add("light");
-    }
+const App = () => {
+	const queryParams = new URLSearchParams(document.location.search);
+	const selectedModel = queryParams.get("model");
+	const selectedFinetune = queryParams.get("finetune");
 
-    // Save theme preference to localStorage
-    localStorage.setItem("theme", theme);
-  }, [theme]);
+	const defaultModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+	const [params, setParams] = useState<Params>(() => {
+		// Try to get stored model from sessionStorage
+		const storedModel = sessionStorage.getItem("selectedModel");
 
-  // Scroll to bottom on mount
-  useEffect(() => {
-    scrollToBottom();
-  }, [scrollToBottom]);
+		return {
+			lora: selectedFinetune || null,
+			max_tokens: 512,
+			model: (selectedModel || storedModel || defaultModel) as keyof AiModels,
+			stream: true,
+		};
+	});
 
-  const toggleTheme = () => {
-    const newTheme = theme === "dark" ? "light" : "dark";
-    setTheme(newTheme);
-  };
+	const [error, setError] = useState("");
+	const [codeVisible, setCodeVisible] = useState(false);
+	const [settingsVisible, setSettingsVisible] = useState(false);
+	const [systemMessage, setSystemMessage] = useState("You are a helpful assistant");
+	const [mcpTools, setMcpTools] = useState<Tool[]>([]);
+	const [selectedImage, setSelectedImage] = useState<File | null>(null);
+	const [imagePreview, setImagePreview] = useState<string | null>(null);
 
-  const agent = useAgent({
-    agent: "chat",
-  });
+	const handleImageUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+		const file = event.target.files?.[0];
+		if (file && file.type.startsWith('image/')) {
+			setSelectedImage(file);
+			const reader = new FileReader();
+			reader.onload = (e) => {
+				setImagePreview(e.target?.result as string);
+			};
+			reader.readAsDataURL(file);
+		}
+	};
 
-  const {
-    messages: agentMessages,
-    input: agentInput,
-    handleInputChange: handleAgentInputChange,
-    handleSubmit: handleAgentSubmit,
-    addToolResult,
-    clearHistory,
-    isLoading,
-    stop,
-  } = useAgentChat({
-    agent,
-    maxSteps: 5,
-  });
+	const handleImageRemove = () => {
+		setSelectedImage(null);
+		setImagePreview(null);
+	};
 
-  // Scroll to bottom when messages change
-  useEffect(() => {
-    agentMessages.length > 0 && scrollToBottom();
-  }, [agentMessages, scrollToBottom]);
+	const { messages, input, handleInputChange, handleSubmit: originalHandleSubmit, status, setMessages, error: chatError } = useChat({
+		api: "/api/inference",
+		body: {
+			lora: params.lora,
+			max_tokens: params.max_tokens,
+			model: params.model,
+			stream: params.stream,
+			system_message: systemMessage,
+			tools: mcpTools,
+		},
+		maxSteps: 5,
+		onError: (error) => {
+			console.error('Chat error:', error);
+			if (error.message.includes('Authentication error')) {
+				setError('Authentication error: Please check your Cloudflare AI access. Try switching to a different model.');
+			} else {
+				setError(`Error: ${error.message}`);
+			}
+		},
 
-  const pendingToolCallConfirmation = agentMessages.some((m: Message) =>
-    m.parts?.some(
-      (part) =>
-        part.type === "tool-invocation" &&
-        part.toolInvocation.state === "call" &&
-        toolsRequiringConfirmation.includes(
-          part.toolInvocation.toolName as keyof typeof tools
-        )
-    )
-  );
+		async onToolCall({ toolCall }) {
+			try {
+				// console.log({ onToolCall: toolCall, mcpTools });
+				const mcpTool = mcpTools.find((t) => t.name === toolCall.toolName);
+				// console.log({ mcpTool });
+				if (mcpTool) {
+					const { args } = toolCall as { args: Record<string, any> };
+					// convert any args from string to number if their schema says they should be
+					const convertedArgs = Object.fromEntries(
+						Object.entries(args).map(([key, value]) => {
+							// console.log({ key, value });
+							if (
+								(mcpTool.inputSchema.properties?.[key] as any)?.type === "number" &&
+								typeof value === "string"
+							) {
+								return [key, Number(value)];
+							}
+							return [key, value];
+						}),
+					);
+					// console.log({ toolCall, mcpTool, args, convertedArgs });
+					const calledTool = await (mcpTool as any).callTool(convertedArgs);
+					// console.log({ calledTool });
+					if (Array.isArray(calledTool?.content)) {
+						return (
+							calledTool.content
+								// @ts-expect-error need to fix this
+								.map((c) => {
+									// console.log({ c });
+									if (c.type === "image") {
+										// Extract the base64 data and mime type
+										const { data, mimeType } = c;
+										const binaryData = atob(data);
 
-  const formatTime = (date: Date) => {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  };
+										// Create an array buffer from the binary data
+										const arrayBuffer = new Uint8Array(binaryData.length);
+										for (let i = 0; i < binaryData.length; i++) {
+											arrayBuffer[i] = binaryData.charCodeAt(i);
+										}
 
-  return (
-    <div className="h-[100vh] w-full p-4 flex justify-center items-center bg-fixed overflow-hidden">
-      <HasOpenAIKey />
-      <div className="h-[calc(100vh-2rem)] w-full mx-auto max-w-lg flex flex-col shadow-xl rounded-md overflow-hidden relative border border-neutral-300 dark:border-neutral-800">
-        <div className="px-4 py-3 border-b border-neutral-300 dark:border-neutral-800 flex items-center gap-3 sticky top-0 z-10">
-          <div className="flex items-center justify-center h-8 w-8">
-            <svg
-              width="28px"
-              height="28px"
-              className="text-[#F48120]"
-              data-icon="agents"
-            >
-              <title>Cloudflare Agents</title>
-              <symbol id="ai:local:agents" viewBox="0 0 80 79">
-                <path
-                  fill="currentColor"
-                  d="M69.3 39.7c-3.1 0-5.8 2.1-6.7 5H48.3V34h4.6l4.5-2.5c1.1.8 2.5 1.2 3.9 1.2 3.8 0 7-3.1 7-7s-3.1-7-7-7-7 3.1-7 7c0 .9.2 1.8.5 2.6L51.9 30h-3.5V18.8h-.1c-1.3-1-2.9-1.6-4.5-1.9h-.2c-1.9-.3-3.9-.1-5.8.6-.4.1-.8.3-1.2.5h-.1c-.1.1-.2.1-.3.2-1.7 1-3 2.4-4 4 0 .1-.1.2-.1.2l-.3.6c0 .1-.1.1-.1.2v.1h-.6c-2.9 0-5.7 1.2-7.7 3.2-2.1 2-3.2 4.8-3.2 7.7 0 .7.1 1.4.2 2.1-1.3.9-2.4 2.1-3.2 3.5s-1.2 2.9-1.4 4.5c-.1 1.6.1 3.2.7 4.7s1.5 2.9 2.6 4c-.8 1.8-1.2 3.7-1.1 5.6 0 1.9.5 3.8 1.4 5.6s2.1 3.2 3.6 4.4c1.3 1 2.7 1.7 4.3 2.2v-.1q2.25.75 4.8.6h.1c0 .1.1.1.1.1.9 1.7 2.3 3 4 4 .1.1.2.1.3.2h.1c.4.2.8.4 1.2.5 1.4.6 3 .8 4.5.7.4 0 .8-.1 1.3-.1h.1c1.6-.3 3.1-.9 4.5-1.9V62.9h3.5l3.1 1.7c-.3.8-.5 1.7-.5 2.6 0 3.8 3.1 7 7 7s7-3.1 7-7-3.1-7-7-7c-1.5 0-2.8.5-3.9 1.2l-4.6-2.5h-4.6V48.7h14.3c.9 2.9 3.5 5 6.7 5 3.8 0 7-3.1 7-7s-3.1-7-7-7m-7.9-16.9c1.6 0 3 1.3 3 3s-1.3 3-3 3-3-1.3-3-3 1.4-3 3-3m0 41.4c1.6 0 3 1.3 3 3s-1.3 3-3 3-3-1.3-3-3 1.4-3 3-3M44.3 72c-.4.2-.7.3-1.1.3-.2 0-.4.1-.5.1h-.2c-.9.1-1.7 0-2.6-.3-1-.3-1.9-.9-2.7-1.7-.7-.8-1.3-1.7-1.6-2.7l-.3-1.5v-.7q0-.75.3-1.5c.1-.2.1-.4.2-.7s.3-.6.5-.9c0-.1.1-.1.1-.2.1-.1.1-.2.2-.3s.1-.2.2-.3c0 0 0-.1.1-.1l.6-.6-2.7-3.5c-1.3 1.1-2.3 2.4-2.9 3.9-.2.4-.4.9-.5 1.3v.1c-.1.2-.1.4-.1.6-.3 1.1-.4 2.3-.3 3.4-.3 0-.7 0-1-.1-2.2-.4-4.2-1.5-5.5-3.2-1.4-1.7-2-3.9-1.8-6.1q.15-1.2.6-2.4l.3-.6c.1-.2.2-.4.3-.5 0 0 0-.1.1-.1.4-.7.9-1.3 1.5-1.9 1.6-1.5 3.8-2.3 6-2.3q1.05 0 2.1.3v-4.5c-.7-.1-1.4-.2-2.1-.2-1.8 0-3.5.4-5.2 1.1-.7.3-1.3.6-1.9 1s-1.1.8-1.7 1.3c-.3.2-.5.5-.8.8-.6-.8-1-1.6-1.3-2.6-.2-1-.2-2 0-2.9.2-1 .6-1.9 1.3-2.6.6-.8 1.4-1.4 2.3-1.8l1.8-.9-.7-1.9c-.4-1-.5-2.1-.4-3.1s.5-2.1 1.1-2.9q.9-1.35 2.4-2.1c.9-.5 2-.8 3-.7.5 0 1 .1 1.5.2 1 .2 1.8.7 2.6 1.3s1.4 1.4 1.8 2.3l4.1-1.5c-.9-2-2.3-3.7-4.2-4.9q-.6-.3-.9-.6c.4-.7 1-1.4 1.6-1.9.8-.7 1.8-1.1 2.9-1.3.9-.2 1.7-.1 2.6 0 .4.1.7.2 1.1.3V72zm25-22.3c-1.6 0-3-1.3-3-3 0-1.6 1.3-3 3-3s3 1.3 3 3c0 1.6-1.3 3-3 3"
-                />
-              </symbol>
-              <use href="#ai:local:agents" />
-            </svg>
-          </div>
+										// Create a blob from the array buffer
+										const blob = new Blob([arrayBuffer], { type: mimeType });
 
-          <div className="flex-1">
-            <h2 className="font-semibold text-base">AI Chat Agent</h2>
-          </div>
+										// Create a URL for the blob
+										const blobUrl = URL.createObjectURL(blob);
 
-          <div className="flex items-center gap-2 mr-2">
-            <Bug size={16} />
-            <Toggle
-              toggled={showDebug}
-              aria-label="Toggle debug mode"
-              onClick={() => setShowDebug((prev) => !prev)}
-            />
-          </div>
+										// Return a description of the received data
+										return `Received image: ${mimeType}, size: ${Math.round(data.length / 1024)}KB\n[${blobUrl}]`;
+									}
+									return c.text;
+								})
+								.join("\n")
+						);
+					}
+					return `Sorry, something went wrong. Got this response: ${JSON.stringify(calledTool)}`;
+				}
+			} catch (e) {
+				console.log(e);
+				throw e;
+			}
+		},
+	});
 
-          <Button
-            variant="ghost"
-            size="md"
-            shape="square"
-            className="rounded-full h-9 w-9"
-            onClick={toggleTheme}
-          >
-            {theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}
-          </Button>
+	const handleSubmit = async (e?: React.FormEvent) => {
+		if (selectedImage && imagePreview) {
+			// Create a custom message with image
+			const messageWithImage = {
+				role: 'user' as const,
+				content: input,
+				id: Date.now().toString(),
+				parts: [
+					{
+						type: 'text' as const,
+						text: input
+					},
+					{
+						type: 'file' as const,
+						data: imagePreview.split(',')[1], // Base64 data without prefix
+						mimeType: selectedImage.type
+					}
+				]
+			};
 
-          <Button
-            variant="ghost"
-            size="md"
-            shape="square"
-            className="rounded-full h-9 w-9"
-            onClick={clearHistory}
-          >
-            <Trash size={20} />
-          </Button>
-        </div>
+			console.log('Submitting message with image:', messageWithImage);
 
-        {/* Messages */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4 pb-24 max-h-[calc(100vh-10rem)]">
-          {agentMessages.length === 0 && (
-            <div className="h-full flex items-center justify-center">
-              <Card className="p-6 max-w-md mx-auto bg-neutral-100 dark:bg-neutral-900">
-                <div className="text-center space-y-4">
-                  <div className="bg-[#F48120]/10 text-[#F48120] rounded-full p-3 inline-flex">
-                    <Robot size={24} />
-                  </div>
-                  <h3 className="font-semibold text-lg">Welcome to AI Chat</h3>
-                  <p className="text-muted-foreground text-sm">
-                    Start a conversation with your AI assistant. Try asking
-                    about:
-                  </p>
-                  <ul className="text-sm text-left space-y-2">
-                    <li className="flex items-center gap-2">
-                      <span className="text-[#F48120]">•</span>
-                      <span>Weather information for any city</span>
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <span className="text-[#F48120]">•</span>
-                      <span>Local time in different locations</span>
-                    </li>
-                  </ul>
-                </div>
-              </Card>
-            </div>
-          )}
+			// Add the message to the chat
+			setMessages(prev => [...prev, messageWithImage]);
+			
+			// Clear the image and input
+			setSelectedImage(null);
+			setImagePreview(null);
+			
+			// Submit the chat with image data
+			await originalHandleSubmit(e);
+		} else {
+			// Normal submission without image
+			await originalHandleSubmit(e);
+		}
+	};
 
-          {agentMessages.map((m: Message, index) => {
-            const isUser = m.role === "user";
-            const showAvatar =
-              index === 0 || agentMessages[index - 1]?.role !== m.role;
+	const loading = status === "submitted";
+	const streaming = status === "streaming";
 
-            return (
-              <div key={m.id}>
-                {showDebug && (
-                  <pre className="text-xs text-muted-foreground overflow-scroll">
-                    {JSON.stringify(m, null, 2)}
-                  </pre>
-                )}
-                <div
-                  className={`flex ${isUser ? "justify-end" : "justify-start"}`}
-                >
-                  <div
-                    className={`flex gap-2 max-w-[85%] ${
-                      isUser ? "flex-row-reverse" : "flex-row"
-                    }`}
-                  >
-                    {showAvatar && !isUser ? (
-                      <Avatar username={"AI"} />
-                    ) : (
-                      !isUser && <div className="w-8" />
-                    )}
+	const messageElement = useRef<HTMLDivElement>(null);
 
-                    <div>
-                      <div>
-                        {m.parts?.map((part, i) => {
-                          if (part.type === "text") {
-                            return (
-                              // biome-ignore lint/suspicious/noArrayIndexKey: immutable index
-                              <div key={i}>
-                                <Card
-                                  className={`p-3 rounded-md bg-neutral-100 dark:bg-neutral-900 ${
-                                    isUser
-                                      ? "rounded-br-none"
-                                      : "rounded-bl-none border-assistant-border"
-                                  } ${
-                                    part.text.startsWith("scheduled message")
-                                      ? "border-accent/50"
-                                      : ""
-                                  } relative`}
-                                >
-                                  {part.text.startsWith(
-                                    "scheduled message"
-                                  ) && (
-                                    <span className="absolute -top-3 -left-2 text-base">
-                                      🕒
-                                    </span>
-                                  )}
-                                  <MemoizedMarkdown
-                                    id={`${m.id}-${i}`}
-                                    content={part.text.replace(
-                                      /^scheduled message: /,
-                                      ""
-                                    )}
-                                  />
-                                </Card>
-                                <p
-                                  className={`text-xs text-muted-foreground mt-1 ${
-                                    isUser ? "text-right" : "text-left"
-                                  }`}
-                                >
-                                  {formatTime(
-                                    new Date(m.createdAt as unknown as string)
-                                  )}
-                                </p>
-                              </div>
-                            );
-                          }
+	useHotkeys("meta+enter, ctrl+enter", () => handleSubmit(), {
+		enableOnFormTags: ["textarea"],
+	});
 
-                          if (part.type === "tool-invocation") {
-                            const toolInvocation = part.toolInvocation;
-                            const toolCallId = toolInvocation.toolCallId;
-                            const needsConfirmation =
-                              toolsRequiringConfirmation.includes(
-                                toolInvocation.toolName as keyof typeof tools
-                              );
+	const activeModel = models.find((model) => model.name === params.model);
 
-                            // Skip rendering the card in debug mode
-                            if (showDebug) return null;
+	return (
+		<main className="w-full h-full bg-gray-50 md:px-6">
+			<ViewCodeModal
+				params={params}
+				messages={messages}
+				visible={codeVisible}
+				handleHide={(e) => {
+					e.stopPropagation();
+					setCodeVisible(false);
+				}}
+			/>
 
-                            return (
-                              <ToolInvocationCard
-                                // biome-ignore lint/suspicious/noArrayIndexKey: using index is safe here as the array is static
-                                key={`${toolCallId}-${i}`}
-                                toolInvocation={toolInvocation}
-                                toolCallId={toolCallId}
-                                needsConfirmation={needsConfirmation}
-                                addToolResult={addToolResult}
-                              />
-                            );
-                          }
-                          return null;
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-          <div ref={messagesEndRef} />
-        </div>
+			<div className="h-full max-w-[1400px] mx-auto items-start md:pb-[168px]">
+				<Header onSetCodeVisible={setCodeVisible} />
 
-        {/* Input Area */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleAgentSubmit(e, {
-              data: {
-                annotations: {
-                  hello: "world",
-                },
-              },
-            });
-            setTextareaHeight("auto"); // Reset height after submission
-          }}
-          className="p-3 bg-neutral-50 absolute bottom-0 left-0 right-0 z-10 border-t border-neutral-300 dark:border-neutral-800 dark:bg-neutral-900"
-        >
-          <div className="flex items-center gap-2">
-            <div className="flex-1 relative">
-              <Textarea
-                disabled={pendingToolCallConfirmation}
-                placeholder={
-                  pendingToolCallConfirmation
-                    ? "Please respond to the tool confirmation above..."
-                    : "Send a message..."
-                }
-                className="flex w-full border border-neutral-200 dark:border-neutral-700 px-3 py-2  ring-offset-background placeholder:text-neutral-500 dark:placeholder:text-neutral-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-300 dark:focus-visible:ring-neutral-700 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-neutral-900 disabled:cursor-not-allowed disabled:opacity-50 md:text-sm min-h-[24px] max-h-[calc(75dvh)] overflow-hidden resize-none rounded-2xl !text-base pb-10 dark:bg-neutral-900"
-                value={agentInput}
-                onChange={(e) => {
-                  handleAgentInputChange(e);
-                  // Auto-resize the textarea
-                  e.target.style.height = "auto";
-                  e.target.style.height = `${e.target.scrollHeight}px`;
-                  setTextareaHeight(`${e.target.scrollHeight}px`);
-                }}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.nativeEvent.isComposing
-                  ) {
-                    e.preventDefault();
-                    handleAgentSubmit(e as unknown as React.FormEvent);
-                    setTextareaHeight("auto"); // Reset height on Enter submission
-                  }
-                }}
-                rows={2}
-                style={{ height: textareaHeight }}
-              />
-              <div className="absolute bottom-0 right-0 p-2 w-fit flex flex-row justify-end">
-                {isLoading ? (
-                  <button
-                    type="button"
-                    onClick={stop}
-                    className="inline-flex items-center cursor-pointer justify-center gap-2 whitespace-nowrap text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 bg-primary text-primary-foreground hover:bg-primary/90 rounded-full p-1.5 h-fit border border-neutral-200 dark:border-neutral-800"
-                    aria-label="Stop generation"
-                  >
-                    <Stop size={16} />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    className="inline-flex items-center cursor-pointer justify-center gap-2 whitespace-nowrap text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 bg-primary text-primary-foreground hover:bg-primary/90 rounded-full p-1.5 h-fit border border-neutral-200 dark:border-neutral-800"
-                    disabled={pendingToolCallConfirmation || !agentInput.trim()}
-                    aria-label="Send message"
-                  >
-                    <PaperPlaneTilt size={16} />
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}
+				<div className="flex h-full md:pb-8 items-start md:flex-row flex-col">
+					<div className="md:w-1/3 w-full h-full md:overflow-auto bg-white md:rounded-md shadow-md md:block z-10">
+						<div className="bg-ai h-[3px]" />
+						<section className="rounded-lg bg-white p-4">
+							<div className="flex align-middle">
+								<span className="text-lg font-semibold">
+									Workers AI LLM Playground
+								</span>
+								<div className="ml-3 mt-1">
+									<svg
+										width="20"
+										height="19"
+										viewBox="0 0 20 19"
+										fill="none"
+										xmlns="http://www.w3.org/2000/svg"
+									>
+										<title>Workers AI Logo</title>
+										<path
+											d="M12.5308 1.03827L12.6216 1.59529C13.1993 5.14062 16.1116 7.84036 19.6905 8.14824C16.1135 8.45595 13.2049 11.1586 12.6359 14.7035L12.5308 15.3581L12.4257 14.7035C11.8567 11.1586 8.94812 8.45595 5.37109 8.14824C8.94997 7.84036 11.8623 5.14062 12.44 1.59529L12.5308 1.03827Z"
+											fill="url(#paint0_linear_1012_8647)"
+										/>
+										<path
+											d="M2.92921 0.712708L2.96222 0.915259C3.1723 2.20447 4.23133 3.1862 5.53274 3.29815C4.232 3.41005 3.17434 4.39284 2.96742 5.68188L2.92921 5.91992L2.891 5.68188C2.68409 4.39284 1.62642 3.41005 0.325684 3.29815C1.62709 3.1862 2.68612 2.20447 2.89621 0.915259L2.92921 0.712708Z"
+											fill="url(#paint1_linear_1012_8647)"
+										/>
+										<path
+											d="M2.92897 12.4291L2.9661 12.6569C3.20245 14.1073 4.39385 15.2118 5.85794 15.3377C4.39461 15.4636 3.20474 16.5692 2.97196 18.0194L2.92897 18.2872L2.88598 18.0194C2.6532 16.5692 1.46333 15.4636 0 15.3377C1.46409 15.2118 2.65549 14.1073 2.89184 12.6569L2.92897 12.4291Z"
+											fill="url(#paint2_linear_1012_8647)"
+										/>
+										<defs>
+											<linearGradient
+												id="paint0_linear_1012_8647"
+												x1="5.37109"
+												y1="9.74315"
+												x2="19.7084"
+												y2="5.85333"
+												gradientUnits="userSpaceOnUse"
+											>
+												<stop stopColor="#901475" />
+												<stop offset="0.505208" stopColor="#CE2F55" />
+												<stop offset="1" stopColor="#FF6633" />
+											</linearGradient>
+											<linearGradient
+												id="paint1_linear_1012_8647"
+												x1="0.325684"
+												y1="3.87812"
+												x2="5.53925"
+												y2="2.46364"
+												gradientUnits="userSpaceOnUse"
+											>
+												<stop stopColor="#901475" />
+												<stop offset="0.505208" stopColor="#CE2F55" />
+												<stop offset="1" stopColor="#FF6633" />
+											</linearGradient>
+											<linearGradient
+												id="paint2_linear_1012_8647"
+												x1="-5.51246e-08"
+												y1="15.9902"
+												x2="5.86526"
+												y2="14.3989"
+												gradientUnits="userSpaceOnUse"
+											>
+												<stop stopColor="#901475" />
+												<stop offset="0.505208" stopColor="#CE2F55" />
+												<stop offset="1" stopColor="#FF6633" />
+											</linearGradient>
+										</defs>
+									</svg>
+								</div>
+								<button
+									type="button"
+									className="ml-auto rounded-md border border-gray-200 px-2 py-1 -mt-1 md:hidden"
+									onClick={() => setSettingsVisible(!settingsVisible)}
+								>
+									<svg
+										width="22"
+										height="22"
+										viewBox="0 0 22 22"
+										fill="none"
+										xmlns="http://www.w3.org/2000/svg"
+									>
+										<title>Settings</title>
+										<path
+											d="M11.0001 7.5625C10.3202 7.5625 9.65558 7.76411 9.09029 8.14182C8.52499 8.51954 8.0844 9.05641 7.82422 9.68453C7.56405 10.3126 7.49597 11.0038 7.62861 11.6706C7.76125 12.3374 8.08864 12.9499 8.56938 13.4307C9.05012 13.9114 9.66263 14.2388 10.3294 14.3714C10.9962 14.5041 11.6874 14.436 12.3155 14.1758C12.9437 13.9157 13.4805 13.4751 13.8582 12.9098C14.236 12.3445 14.4376 11.6799 14.4376 11C14.4376 10.0883 14.0754 9.21398 13.4307 8.56932C12.7861 7.92466 11.9117 7.5625 11.0001 7.5625ZM11.0001 13.0625C10.5921 13.0625 10.1934 12.9415 9.8542 12.7149C9.51502 12.4883 9.25066 12.1662 9.09456 11.7893C8.93845 11.4124 8.89761 10.9977 8.97719 10.5976C9.05677 10.1975 9.2532 9.83004 9.54165 9.54159C9.8301 9.25315 10.1976 9.05671 10.5977 8.97713C10.9978 8.89755 11.4125 8.93839 11.7893 9.0945C12.1662 9.2506 12.4883 9.51496 12.715 9.85414C12.9416 10.1933 13.0626 10.5921 13.0626 11C13.0626 11.547 12.8453 12.0716 12.4585 12.4584C12.0717 12.8452 11.5471 13.0625 11.0001 13.0625Z"
+											fill="#797979"
+										/>
+										<path
+											d="M17.1532 11L19.7107 8.52844L17.4832 4.67156L14.1351 5.63062L13.2379 2.0625H8.76912L7.90631 5.63062L4.53756 4.67156L2.31006 8.53187L4.88131 11.0172L2.31006 13.5059L4.53756 17.3628L7.90631 16.4003L8.78287 19.9375H13.2516L14.1351 16.4106L17.5244 17.38L19.7554 13.5231L17.1532 11ZM16.8438 15.7472L13.8429 14.8844L12.9216 15.5203L12.1654 18.5625H9.85537L9.09912 15.5375L8.20881 14.8844L5.19068 15.7472L4.03568 13.75L6.28381 11.5775V10.4637L4.03568 8.28781L5.19068 6.28719L8.21225 7.15344L9.10256 6.44187L9.85537 3.4375H12.1654L12.9216 6.45563L13.8085 7.16719L16.8438 6.28719L17.9988 8.28781L15.7472 10.4637L15.7816 11.5741L18.0126 13.75L16.8438 15.7472Z"
+											fill="#797979"
+										/>
+									</svg>
+								</button>
+							</div>
 
-const hasOpenAiKeyPromise = fetch("/check-open-ai-key").then((res) =>
-  res.json<{ success: boolean }>()
-);
+							<p className="text-gray-400 text-sm mt-1 mb-4">
+								Explore different Text Generation models by drafting messages and
+								fine-tuning your responses.
+							</p>
 
-function HasOpenAIKey() {
-  const hasOpenAiKey = use(hasOpenAiKeyPromise);
+							<div className="md:mb-4">
+								{
+									<ModelSelector
+										models={models}
+										model={activeModel}
+										onModelSelection={(model) => {
+											const modelName = model ? model.name : defaultModel;
+											// Store selected model in sessionStorage
+											sessionStorage.setItem("selectedModel", modelName);
+											setParams({
+												...params,
+												lora: null,
+												model: modelName,
+											});
+										}}
+									/>
+								}
+							</div>
 
-  if (!hasOpenAiKey.success) {
-    return (
-      <div className="fixed top-0 left-0 right-0 z-50 bg-red-500/10 backdrop-blur-sm">
-        <div className="max-w-3xl mx-auto p-4">
-          <div className="bg-white dark:bg-neutral-900 rounded-lg shadow-lg border border-red-200 dark:border-red-900 p-4">
-            <div className="flex items-start gap-3">
-              <div className="p-2 bg-red-100 dark:bg-red-900/30 rounded-full">
-                <svg
-                  className="w-5 h-5 text-red-600 dark:text-red-400"
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-labelledby="warningIcon"
-                >
-                  <title id="warningIcon">Warning Icon</title>
-                  <circle cx="12" cy="12" r="10" />
-                  <line x1="12" y1="8" x2="12" y2="12" />
-                  <line x1="12" y1="16" x2="12.01" y2="16" />
-                </svg>
-              </div>
-              <div className="flex-1">
-                <h3 className="text-lg font-semibold text-red-600 dark:text-red-400 mb-2">
-                  OpenAI API Key Not Configured
-                </h3>
-                <p className="text-neutral-600 dark:text-neutral-300 mb-1">
-                  Requests to the API, including from the frontend UI, will not
-                  work until an OpenAI API key is configured.
-                </p>
-                <p className="text-neutral-600 dark:text-neutral-300">
-                  Please configure an OpenAI API key by setting a{" "}
-                  <a
-                    href="https://developers.cloudflare.com/workers/configuration/secrets/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-red-600 dark:text-red-400"
-                  >
-                    secret
-                  </a>{" "}
-                  named{" "}
-                  <code className="bg-red-100 dark:bg-red-900/30 px-1.5 py-0.5 rounded text-red-600 dark:text-red-400 font-mono text-sm">
-                    OPENAI_API_KEY
-                  </code>
-                  . <br />
-                  You can also use a different model provider by following these{" "}
-                  <a
-                    href="https://github.com/cloudflare/agents-starter?tab=readme-ov-file#use-a-different-ai-model-provider"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-red-600 dark:text-red-400"
-                  >
-                    instructions.
-                  </a>
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  return null;
-}
+							{activeModel?.finetunes && (
+								<div className="md:mb-4">
+									<FinetuneSelector
+										models={[null, ...activeModel.finetunes]}
+										model={params.lora}
+										onSelection={(model) => {
+											setParams({
+												...params,
+												lora: model ? model.name : null,
+											});
+											setMessages([
+												{
+													content:
+														finetuneTemplates[
+															model?.name as keyof typeof finetuneTemplates
+														] || "",
+													id: "0",
+													role: "user",
+												},
+											]);
+										}}
+									/>
+								</div>
+							)}
+
+							<div
+								className={`mt-4 md:block ${settingsVisible ? "block" : "hidden"}`}
+							>
+								{/* biome-ignore lint/a11y/noLabelWithoutControl: eh */}
+								<label className="font-semibold text-sm block mb-1">
+									System Message
+								</label>
+								<TextareaAutosize
+									className="w-full p-2 border border-gray-200 rounded-md resize-none hover:bg-gray-50"
+									minRows={4}
+									value={systemMessage}
+									onChange={(e) => setSystemMessage(e.target.value)}
+								/>
+							</div>
+							<div
+								className={`mt-4 md:block ${settingsVisible ? "block" : "hidden"}`}
+							>
+								{/* biome-ignore lint/a11y/noLabelWithoutControl: eh */}
+								<label className="font-semibold text-sm block mb-1">
+									Maximum Output Length (Tokens)
+								</label>
+								<div className="flex items-center p-2 border border-gray-200 rounded-md ">
+									<input
+										className="w-full appearance-none cursor-pointer bg-ai rounded-full h-2 [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:shadow-[0_0_0_2px_#901475]"
+										type="range"
+										min={1}
+										max={2048}
+										value={params.max_tokens}
+										onChange={(e) =>
+											setParams({
+												...params,
+												max_tokens: Number.parseInt(e.target.value, 10),
+											})
+										}
+									/>
+									<span className="ml-3 text-md text-gray-800 w-12 text-right">
+										{params.max_tokens}
+									</span>
+								</div>
+							</div>
+
+							<div className="mb-4 hidden">
+								{/* biome-ignore lint/a11y/noLabelWithoutControl: eh */}
+								<label className="text-gray-600 text-sm block mb-1">
+									Streaming
+								</label>
+								<div className="p-2 border border-gray-200 rounded-md">
+									<input
+										type="checkbox"
+										checked={params.stream}
+										onChange={(e) =>
+											setParams({ ...params, stream: e.target.checked })
+										}
+									/>
+								</div>
+							</div>
+						</section>
+
+						{activeModel?.properties.find(
+							(p) => p.property_id === "function_calling" && p.value === "true",
+						) ? (
+							<>
+								<div className="bg-ai h-px mx-2 mt-2 opacity-25" />
+								<McpServers onToolsUpdate={setMcpTools} />
+							</>
+						) : null}
+					</div>
+
+					<div
+						ref={messageElement}
+						className="md:w-2/3 w-full h-full md:ml-6 md:rounded-lg md:shadow-md bg-white relative overflow-auto flex flex-col"
+					>
+						<div className="bg-ai h-[3px] hidden md:block" />
+						<ul className="pb-6 px-6 pt-6">
+							{messages.map((message) => (
+								<div key={message.id}>
+									{!message.parts.some((p) => p.type !== "text") ? null : (
+										<li className="mb-3 flex flex-col items-start border-b border-b-gray-100 w-full pb-3">
+											{message.parts.map((part, i) =>
+												part.type === "file" ? (
+													part.mimeType.startsWith("image/") ? (
+														<img
+															// biome-ignore lint/suspicious/noArrayIndexKey: it's fine
+															key={i}
+															className="max-w-md mx-auto"
+															src={`data:${part.mimeType};base64,${part.data}`}
+															// biome-ignore lint/a11y/noRedundantAlt: it's fine
+															alt="Image from tool call response"
+														/>
+													) : null
+												) : part.type === "tool-invocation" ? (
+													// biome-ignore lint/suspicious/noArrayIndexKey: <expla	nation>
+													<div key={i}>
+														<div className="w-full text-center italic text-xs text-gray-400 font-mono max-h-20 overflow-auto break-all px-2 whitespace-pre-line">
+															[tool] {part.toolInvocation.toolName}(
+															{JSON.stringify(
+																part.toolInvocation.args,
+															)}
+															) =&gt;&nbsp;
+															{part.toolInvocation.state === "call" &&
+															status === "ready"
+																? "awaiting confirmation..."
+																: part.toolInvocation.state ===
+																		"call"
+																	? "pending..."
+																	: part.toolInvocation.state ===
+																			"result"
+																		? part.toolInvocation.result
+																		: null}
+														</div>
+														{part.toolInvocation.state === "result" &&
+														part.toolInvocation.result.match(
+															/\[blob:.*]/,
+														) ? (
+															<img
+																className="block max-w-md mx-auto mt-3"
+																src={
+																	part.toolInvocation.result.match(
+																		/\[(blob:.*)]/,
+																	)[1]
+																}
+																// biome-ignore lint/a11y/noRedundantAlt: it's fine
+																alt="Image from tool call response"
+															/>
+														) : null}
+													</div>
+												) : null,
+											)}
+										</li>
+									)}
+									{message.content ? (
+										<li className="mb-3 flex items-start border-b border-b-gray-100 w-full py-2">
+											<div className="mr-3 w-[80px]">
+												<button
+													type="button"
+													className={`px-3 py-2 bg-orange-100 hover:bg-orange-200 rounded-lg text-sm capitalize cursor-pointer ${
+														(streaming || loading) &&
+														"pointer-events-none"
+													}`}
+												>
+													{message.role}
+												</button>
+											</div>
+											<div className="relative grow">
+												<TextareaAutosize
+													className={`rounded-md p-3 w-full resize-none mt-[-6px] hover:bg-gray-50 ${
+														(streaming || loading) &&
+														"pointer-events-none"
+													}`}
+													value={message.content}
+													disabled={true}
+													onChange={handleInputChange}
+												/>
+											</div>
+										</li>
+									) : null}
+								</div>
+							))}
+
+							{!loading ? null : (
+								<li className="mb-3 flex items-start border-b border-b-gray-100 w-full py-2">
+									<div className="mr-3 w-[80px]">
+										<button
+											type="button"
+											className="px-3 py-2 bg-orange-100 hover:bg-orange-200 rounded-lg text-sm capitalize cursor-pointer pointer-events-none"
+										>
+											Assistant
+										</button>
+									</div>
+									<div className="relative grow">
+										<TextareaAutosize
+											className="rounded-md p-3 w-full resize-none mt-[-6px] hover:bg-gray-50 pointer-events-none"
+											value="..."
+											disabled={true}
+											onChange={handleInputChange}
+										/>
+									</div>
+								</li>
+							)}
+
+							{/*{messages.map((message, idx) =>*/}
+							{/*  message.role === 'system' ? null : (*/}
+							{loading || streaming ? null : (
+								<li className="mb-3 flex items-start border-b border-b-gray-100 w-full py-2">
+									<div className="mr-3 w-[80px]">
+										<button
+											type="button"
+											className="px-3 py-2 bg-orange-100 hover:bg-orange-200 rounded-lg text-sm capitalize cursor-pointer"
+										>
+											User
+										</button>
+									</div>
+
+									<div className="relative grow">
+										<div className="flex items-start gap-2">
+											<TextareaAutosize
+												className="rounded-md p-3 w-full resize-none mt-[-6px] hover:bg-gray-50"
+												placeholder="Enter a message..."
+												value={input}
+												disabled={loading || streaming}
+												onChange={handleInputChange}
+											/>
+											<div className="flex flex-col gap-2 mt-[-6px]">
+												<input
+													type="file"
+													accept="image/*"
+													onChange={handleImageUpload}
+													className="hidden"
+													id="image-upload"
+													disabled={loading || streaming}
+												/>
+												<label
+													htmlFor="image-upload"
+													className={`p-2 rounded-md border border-gray-200 hover:bg-gray-50 cursor-pointer ${
+														loading || streaming ? "opacity-50 pointer-events-none" : ""
+													}`}
+													title="Upload image"
+												>
+													<ImageIcon />
+												</label>
+											</div>
+										</div>
+										{imagePreview && (
+											<div className="mt-2 relative">
+												<img
+													src={imagePreview}
+													alt="Preview"
+													className="max-w-xs max-h-32 rounded-md"
+												/>
+												<button
+													type="button"
+													onClick={handleImageRemove}
+													className="absolute top-1 right-1 bg-red-500 text-white rounded-full w-6 h-6 flex items-center justify-center text-xs hover:bg-red-600"
+													title="Remove image"
+												>
+													×
+												</button>
+												{!params.model.includes('vision') && (
+													<div className="mt-2 p-2 bg-yellow-50 border border-yellow-200 rounded-md text-xs text-yellow-800">
+														⚠️ Image upload requires a vision model. Current model: {params.model}
+													</div>
+												)}
+											</div>
+										)}
+									</div>
+								</li>
+							)}
+						</ul>
+
+						<div className="sticky mt-auto bottom-0 left-0 right-0 bg-white flex items-center p-5 border-t border-t-gray-200">
+							{error || chatError ? (
+								<div className="text-sm text-red-600 md:block hidden">{error || chatError?.message}</div>
+							) : (
+								<div className="text-sm text-gray-400 md:block hidden">
+									Send messages and generate a response (⌘/Ctrl + Enter)
+								</div>
+							)}
+							<button
+								type="button"
+								onClick={() => {
+									setError("");
+									setMessages([]);
+								}}
+								className={`ml-auto mr-8 text-gray-500 hover:text-violet-900 ${
+									(streaming || loading) && "pointer-events-none opacity-50"
+								}`}
+							>
+								Clear
+							</button>
+							<button
+								type="button"
+								disabled={loading || streaming}
+								onClick={handleSubmit}
+								className={`bg-ai-loop bg-size-[200%_100%] hover:animate-gradient-background ${
+									loading || streaming ? "animate-gradient-background" : ""
+								} text-white rounded-md shadow-md py-2 px-6 flex items-center`}
+							>
+								Run
+								<div className="ml-2 mt-[2px]">
+									<SparkleIcon />
+								</div>
+							</button>
+						</div>
+					</div>
+				</div>
+
+				<Footer />
+			</div>
+		</main>
+	);
+};
+
+export default App;
